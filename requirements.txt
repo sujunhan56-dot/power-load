@@ -3,3 +3,6 @@ uvicorn
 scikit-learn
 pandas
 numpy
+# 开发/测试：pytest 跑 tests/，httpx 为 FastAPI TestClient 的依赖
+pytest
+httpx
