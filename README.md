@@ -28,11 +28,13 @@ flowchart LR
         HEALTH["GET /health"]
         METRICS["GET /metrics"]
         PREDICT["POST /predict<br/>预测 + 可选残差/异常判定"]
+        FORECAST["POST /forecast<br/>递归多步预测 1~72h"]
     end
     CSV --> FEAT
     TRAIN --> PKL
     ANOM --> JSON
     PKL --> PREDICT
+    PKL --> FORECAST
     JSON --> METRICS
     JSON --> PREDICT
 ```
@@ -46,6 +48,7 @@ flowchart LR
 - 特征：小时/星期/月份的 sin-cos 编码、周末与节假日标记、温度及冷热阈值项、lag 1/24/168、24h 与 168h 滚动均值。滞后/滚动特征只用当前时刻之前的数据（滚动均值先 `shift(1)`），避免泄漏。
 - 预测：Ridge 线性模型与 HistGradientBoosting 对比，基线为昨日同时刻（lag_24）。按时间顺序 80/20 划分（不打乱），训练集剔除异常点；MAPE/RMSE 只在测试段非异常点上统计。
 - 异常检测：预测残差 + 稳健尺度估计（MAD）定阈值（4σ，σ 仅由训练残差估计），在带标签测试段上统计召回率与精确率。
+- 多步预测：`forecast_recursive()` 递归策略——每步预测值回填进负荷序列作后续步的 lag/滚动特征，特征构造与 `features()` 同口径（有测试验证第一步与单步管线逐值一致）；未来温度可传入预报，缺省用昨日同时刻温度。模型 pickle 经带 mtime 失效的缓存加载，重新训练后无需重启进程。
 
 ## 结果（seed=42 实测）
 
@@ -79,14 +82,14 @@ pip install -r requirements.txt
 # 2) 训练（生成 artifacts/hgb.pkl 与 artifacts/model.json，并打印指标）
 python -c "from app.core import train; print(train())"
 
-# 3) 跑测试（9 个：核心管线 / 特征无泄漏与时间划分 / API 接口）
+# 3) 跑测试（14 个：核心管线 / 特征无泄漏与时间划分 / API 接口 / 递归多步预测与模型缓存）
 pytest tests -q
 
 # 4) 启动 API
 uvicorn app.main:app --port 8000
 ```
 
-接口：`GET /health`、`GET /metrics`、`POST /predict`（传特征，附 actual_mw 时同时返回残差与异常判定）。模型文件缺失时 `/metrics`、`/predict` 会先自动训练一次。
+接口：`GET /health`、`GET /metrics`、`POST /predict`（传特征，附 actual_mw 时同时返回残差与异常判定）、`POST /forecast`（以数据文件末尾为历史递归预测未来 1~72 小时，可传 `future_temps`/`future_holidays`，缺省温度用昨日同时刻）。模型文件缺失时 `/metrics`、`/predict`、`/forecast` 会先自动训练一次。
 
 ```bash
 curl -s http://127.0.0.1:8000/health
@@ -94,6 +97,10 @@ curl -s http://127.0.0.1:8000/health
 curl -s -X POST http://127.0.0.1:8000/predict \
   -H "Content-Type: application/json" \
   -d '{"hour_sin":0.259,"hour_cos":-0.966,"dow_sin":0.782,"dow_cos":0.623,"month_sin":0.5,"month_cos":0.866,"is_weekend":0,"is_holiday":0,"temp_c":22.0,"temp_hot":0.0,"temp_cold":0.0,"lag_1":8100.0,"lag_24":8000.0,"lag_168":7900.0,"roll24_mean":7600.0,"roll168_mean":7500.0}'
+
+# 递归预测未来 24 小时（温度缺省用昨日同时刻）
+curl -s -X POST http://127.0.0.1:8000/forecast \
+  -H "Content-Type: application/json" -d '{"horizon":24}'
 ```
 
 ## 运行示例
@@ -111,8 +118,8 @@ $ python -c "from app.core import train; print(train())"
 
 ```console
 $ pytest tests -q
-.........                                                                [100%]
-9 passed
+..............                                                           [100%]
+14 passed
 ```
 
 API（`uvicorn app.main:app --port 8000` 启动后，用上文「快速开始」中的 curl 示例请求；第二条在同一特征上额外传 `"actual_mw":13000.0` 演示异常判定）：
@@ -131,8 +138,8 @@ $ curl -s -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/js
 ```
 power-load/
 ├── app/
-│   ├── core.py        # 数据生成、特征、训练、异常检测、单步预测
-│   └── main.py        # FastAPI 接口层（/health /metrics /predict）
+│   ├── core.py        # 数据生成、特征、训练、异常检测、单步/递归多步预测
+│   └── main.py        # FastAPI 接口层（/health /metrics /predict /forecast）
 ├── data/
 │   └── load_hourly.csv  # 合成数据（seed=42）
 ├── artifacts/
@@ -141,7 +148,8 @@ power-load/
 ├── tests/
 │   ├── test_core.py       # 生成/特征/训练指标
 │   ├── test_features.py   # 特征无泄漏、时间划分
-│   └── test_api.py        # /health /metrics /predict 异常判定
+│   ├── test_api.py        # /health /metrics /predict 异常判定
+│   └── test_forecast.py   # 递归多步预测口径/回填/校验、模型缓存失效
 ├── requirements.txt
 └── README.md
 ```
@@ -149,6 +157,6 @@ power-load/
 ## 局限与下一步
 
 - **合成数据**：季节性过于规整，指标优于真实场景；替换为真实公开数据（如 PJM/GEFCom）后需重估指标，异常标签在真实数据中通常也不可得，评估方式需改为人工标注或注入评估。
-- 当前为单步预测；多步（未来 24h）需递归或直接多输出策略。
+- 多步预测为递归策略，误差随步数累积（horizon 上限 72h）；直接多输出策略可作对比。未来温度缺省用昨日同时刻，真实场景应接天气预报。
 - 异常检测为单点残差法，可扩展为时序上下文模型（如 Isolation Forest / 自编码器）对比。
-- `predict_one` 每次调用重新加载 pickle，只适合低频调用/演示；高并发场景应改为启动时加载并常驻内存。
+- 模型经进程内缓存常驻内存（pickle 文件变化自动失效）；多进程部署时各进程各缓存一份，属预期行为。

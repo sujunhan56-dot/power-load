@@ -6,6 +6,7 @@
                    先触发一次训练再返回。指标基于合成数据，见 README。
     POST /predict  传单行特征返回预测负荷（MW）；附带 actual_mw 时
                    同时返回残差与异常判定（|残差| > 训练期 MAD 阈值）。
+    POST /forecast 以数据文件末尾为历史，递归多步预测未来 1~72 小时。
 
 启动：uvicorn app.main:app --port 8000（在项目根目录下运行）。
 核心逻辑（数据生成、特征、训练、预测）在 app/core.py，本文件只做
@@ -15,10 +16,11 @@
 import json
 import os
 
-from fastapi import FastAPI
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 
-from .core import MODEL, MODEL_PKL, predict_one, train
+from .core import (MODEL, MODEL_PKL, forecast_recursive, load_data,
+                   predict_one, train)
 
 app = FastAPI(title="Power Load Forecast & Anomaly Detection")
 
@@ -38,6 +40,19 @@ class PredictIn(BaseModel):
     lag_1: float; lag_24: float; lag_168: float
     roll24_mean: float; roll168_mean: float
     actual_mw: float | None = None
+
+
+class ForecastIn(BaseModel):
+    """POST /forecast 入参：递归多步预测的步数与未来外生变量。
+
+    horizon 为预测小时数（1~72，默认 24）。future_temps /
+    future_holidays 可选，长度须与 horizon 一致；温度缺省时用
+    昨日同时刻温度，节假日缺省为全 0。历史序列取数据文件末尾。
+    """
+
+    horizon: int = Field(default=24, ge=1, le=72)
+    future_temps: list[float] | None = None
+    future_holidays: list[int] | None = None
 
 
 def _ensure_trained():
@@ -83,3 +98,24 @@ def predict(inp: PredictIn):
         out.update({"residual_mw": round(resid, 1),
                     "is_anomaly": bool(abs(resid) > m["anomaly"]["threshold_mw"])})
     return out
+
+
+@app.post("/forecast")
+def forecast(inp: ForecastIn):
+    """递归多步预测：以数据文件末尾为历史，逐小时预测并把预测值
+    回填为后续步的 lag/滚动特征。返回 horizon、温度假设来源与
+    forecast 列表（timestamp / predicted_mw）。外生变量长度与
+    horizon 不一致等入参问题返回 422。"""
+    _ensure_trained()
+    try:
+        out = forecast_recursive(load_data(), horizon=inp.horizon,
+                                 future_temps=inp.future_temps,
+                                 future_holidays=inp.future_holidays)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    return {"horizon": inp.horizon,
+            "temp_assumption": ("provided" if inp.future_temps is not None
+                                else "same hour previous day"),
+            "forecast": [{"timestamp": r["timestamp"].isoformat(),
+                          "predicted_mw": round(r["predicted_mw"], 1)}
+                         for r in out]}

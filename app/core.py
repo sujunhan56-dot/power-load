@@ -8,12 +8,14 @@
 
 管线概览：generate/load_data -> features（无泄漏的滞后/滚动特征）
 -> time_split（按时间顺序 80/20）-> train（Ridge 与 HGB 对比 + MAD 阈值
-异常检测）-> predict_one（加载已训练的 HGB 模型做单步预测）。
+异常检测）-> predict_one（单步预测）/ forecast_recursive（递归多步预测）。
 """
 
 import json
+import math
 import os
 import pickle
+import threading
 
 import numpy as np
 import pandas as pd
@@ -187,14 +189,131 @@ def train():
     return metrics
 
 
+# 已加载模型的进程内缓存：键为 (路径, mtime_ns, 大小)，train() 重写
+# pickle 后 mtime/大小变化会自动失效，无需重启进程。FastAPI 同步端点
+# 在线程池中运行，故加载时加锁避免并发重复加载。
+_model_cache = {}
+_model_lock = threading.Lock()
+
+
+def _load_model():
+    """加载已训练的 HGB 模型（带 mtime 失效的缓存）。
+
+    注意 pickle 只应加载本项目自己生成的可信文件（train() 的产物）。
+    """
+    st = os.stat(MODEL_PKL)
+    key = (MODEL_PKL, st.st_mtime_ns, st.st_size)
+    with _model_lock:
+        if key not in _model_cache:
+            with open(MODEL_PKL, "rb") as f:
+                model = pickle.load(f)
+            _model_cache.clear()
+            _model_cache[key] = model
+        return _model_cache[key]
+
+
 def predict_one(row: dict):
     """用已训练的 HGB 模型对单行特征做单步预测，返回预测负荷（MW）。
 
     ``row`` 须包含 FEATS 中的全部特征（多余键忽略，缺键抛 KeyError）。
-    模型文件由 train() 生成；此处每次调用重新加载 pickle，只适合低频
-    调用/演示场景。注意 pickle 只应加载本项目自己生成的可信文件。
+    模型文件由 train() 生成，经 _load_model() 缓存加载。
     """
-    with open(MODEL_PKL, "rb") as f:
-        m = pickle.load(f)
+    m = _load_model()
     x = pd.DataFrame([{k: row[k] for k in FEATS}])
     return float(m.predict(x)[0])
+
+
+def _feature_row(ts, temp_c, is_holiday, loads):
+    """为时刻 ``ts`` 构造一行与 features() 完全同口径的特征。
+
+    ``loads`` 是 ``ts`` 之前按时间顺序的负荷序列（实际值与已预测值
+    混合），至少 168 个：lag_1/24/168 分别取倒数第 1/24/168 个，
+    roll24/roll168_mean 为最近 24/168 小时（不含当前时刻）均值，
+    与 features() 中 shift 后 rolling 的定义一致。
+    """
+    row = {}
+    for col, value, period in (("hour", ts.hour, 24),
+                               ("dow", ts.day_of_week, 7),
+                               ("month", ts.month, 12)):
+        row[col + "_sin"] = math.sin(2 * math.pi * value / period)
+        row[col + "_cos"] = math.cos(2 * math.pi * value / period)
+    row["is_weekend"] = int(ts.day_of_week >= 5)
+    row["is_holiday"] = int(is_holiday)
+    row["temp_c"] = float(temp_c)
+    row["temp_hot"] = max(float(temp_c) - 26, 0.0)
+    row["temp_cold"] = max(8 - float(temp_c), 0.0)
+    row["lag_1"] = loads[-1]
+    row["lag_24"] = loads[-24]
+    row["lag_168"] = loads[-168]
+    row["roll24_mean"] = float(np.mean(loads[-24:]))
+    row["roll168_mean"] = float(np.mean(loads[-168:]))
+    return row
+
+
+def forecast_recursive(history, horizon=24, future_temps=None,
+                       future_holidays=None):
+    """从 ``history`` 末尾起递归多步预测未来 ``horizon`` 小时负荷。
+
+    每一步的预测值会回填进负荷序列，作为后续步的 lag/滚动特征
+    （递归策略），因此误差会随步数累积，horizon 限定在 1~72。
+
+    参数：
+        history: 含 timestamp / load_mw / temp_c 列的 DataFrame，
+            至少 168 行且末尾 168 小时须为连续小时序列（否则
+            lag_168 等特征错位），load_mw 须为有限数值。
+        horizon: 预测步数（小时），1~72。
+        future_temps: 未来各步温度预报（长度须等于 horizon）；
+            缺省时用昨日同时刻温度（超过 24 步后滚动复用）。
+        future_holidays: 未来各步节假日标记 0/1（长度须等于
+            horizon）；缺省为全 0。
+
+    返回：[{"timestamp": Timestamp, "predicted_mw": float}, ...]，
+    时间戳为 history 末尾之后连续的整点。预测值下限截断为 0
+    （负荷物理上非负，截断值同时用于回填）。入参不合法抛 ValueError。
+    """
+    if isinstance(horizon, bool) or not isinstance(horizon, int) \
+            or not 1 <= horizon <= 72:
+        raise ValueError("horizon must be an int in 1..72")
+    for name, seq in (("future_temps", future_temps),
+                      ("future_holidays", future_holidays)):
+        if seq is not None and len(seq) != horizon:
+            raise ValueError(f"{name} length must equal horizon")
+    if future_temps is not None and not all(
+            math.isfinite(float(t)) for t in future_temps):
+        raise ValueError("future_temps must be finite")
+    if future_holidays is not None and not all(
+            h in (0, 1) for h in future_holidays):
+        raise ValueError("future_holidays must be 0/1")
+    missing = {"timestamp", "load_mw", "temp_c"} - set(history.columns)
+    if missing:
+        raise ValueError(f"history missing columns: {sorted(missing)}")
+    if len(history) < 168:
+        raise ValueError("history needs at least 168 hourly rows")
+    ts = pd.to_datetime(history["timestamp"])
+    tail_ts = ts.iloc[-168:]
+    if not (tail_ts.diff().dropna() == pd.Timedelta(hours=1)).all():
+        raise ValueError("last 168 history timestamps must be consecutive hours")
+    loads = [float(v) for v in history["load_mw"]]
+    if not all(math.isfinite(v) for v in loads[-168:]):
+        raise ValueError("history load_mw must be finite")
+    hist_temps = [float(v) for v in history["temp_c"].iloc[-24:]]
+
+    model = _load_model()
+    out, temps_used = [], []
+    start = ts.iloc[-1] + pd.Timedelta(hours=1)
+    for i in range(horizon):
+        step_ts = start + pd.Timedelta(hours=i)
+        if future_temps is not None:
+            temp = float(future_temps[i])
+        elif i < 24:
+            temp = hist_temps[i]  # 昨日同时刻温度
+        else:
+            temp = temps_used[i - 24]
+        temps_used.append(temp)
+        holiday = future_holidays[i] if future_holidays is not None else 0
+        row = _feature_row(step_ts, temp, holiday, loads)
+        pred = max(0.0, float(model.predict(
+            pd.DataFrame([{k: row[k] for k in FEATS}]))[0]))
+        loads.append(pred)  # 回填：后续步的 lag/滚动特征用预测值
+        out.append({"timestamp": step_ts, "predicted_mw": pred})
+    return out
